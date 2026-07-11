@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8"><title>XEVIOUS CO-OP - BULLET SYNC FIXED</title>
+<style>
+    body { margin: 0; background: #111; color: #fff; overflow: hidden; font-family: sans-serif; }
+    #game { display: flex; width: 100vw; height: 100vh; background: #000; }
+    .scr { flex: 1; position: relative; height: 100%; box-sizing: border-box; }
+    canvas { width: 100%; height: 100%; display: block; background: #0c1a0c; }
+    .lbl { position: absolute; top: 10px; left: 10px; background: rgba(0,0,0,0.8); padding: 6px; font-size: 11px; font-weight: bold; border: 1px solid #444; }
+</style>
+</head>
+<body>
+<div id="game">
+    <div class="scr"><div class="lbl" style="color:#e74c3c">1P: PLAYER SCREEN (REAR)</div><canvas id="lCvs"></canvas></div>
+    <div class="scr" style="border-left:4px solid #444"><div class="lbl" style="color:#3498db">2P: COM SCREEN (FORWARD - 1 SCREEN AHEAD)</div><canvas id="rCvs"></canvas></div>
+</div>
+<script>
+const cvs = [document.getElementById('lCvs'), document.getElementById('rCvs')];
+const ctx = cvs.map(c => c.getContext('2d'));
+let w, h;
+const keys = {};
+let gameOver = false;
+
+const BOMB_MAX_CHARGE = 90;   // 満タンまでのフレーム数
+const BOMB_MIN_CHARGE = 8;    // これ未満は不発
+const BULLET_HALF_W = 2;      // 自機弾サイズ（旧仕様）
+const BULLET_H = 15;
+const BULLET_HALF_W_COM = 4;  // COM弾は大きいまま
+const BULLET_H_COM = 30;
+
+// 敵の大中小特大ステータス（硬さ倍・弾なし・体当たり用）
+const ENEMY_STATS = {
+    small:  { size: 9,  hp: 4,  color: '#95a5a6', spd: 1.1 },
+    medium: { size: 17, hp: 8,  color: '#e67e22', spd: 0.8 },
+    large:  { size: 27, hp: 16, color: '#c0392b', spd: 0.55 },
+    huge:   { size: 55, hp: 40, color: '#8e44ad', spd: 0.28 }
+};
+
+// 各画面のローカル環境
+const worlds = [
+    { sY: 8000, forest: [], river: [], enemies: [], b: [], explosions: [] }, // 0: 1P世界（後ろ）
+    { sY: 8000, forest: [], river: [], enemies: [], b: [], explosions: [] }  // 1: 2P世界（1画面先）
+];
+
+function freshShip(speed) {
+    return { x: 0, y: 0, size: 12, speed, tX: 0, tY: 0, lives: 3, alive: true, invuln: 0, charge: 0 };
+}
+const p = [ freshShip(5), freshShip(4) ]; // 0: 1P(赤) / 1: 2P COM(青)
+
+function resize() {
+    w = window.innerWidth / 2; h = window.innerHeight;
+    cvs.forEach(c => { c.width = w; c.height = h; });
+
+    // 初回配置
+    if (p[0].x === 0) {
+        p[0].x = w / 2; p[0].y = h * 0.8;
+        p[1].x = w / 2; p[1].y = h * 0.8;
+        p[1].tX = p[1].x; p[1].tY = p[1].y;
+        worlds[1].sY = worlds[0].sY - h; // COM側（1）のスクロールを1画面分先行
+    }
+}
+window.addEventListener('resize', resize);
+window.addEventListener('keydown', e => {
+    keys[e.key] = true; if(e.key === ' ') e.preventDefault();
+    if (e.key === 'Enter' && gameOver) resetGame();
+});
+window.addEventListener('keyup', e => {
+    keys[e.key] = false;
+    if (e.key === ' ') triggerBomb();
+});
+
+// チャージボム発動：COM機体（2P）を中心に爆発、範囲内の敵にダメージ
+function triggerBomb() {
+    const charge = p[0].charge;
+    p[0].charge = 0;
+    if (!p[0].alive || charge < BOMB_MIN_CHARGE) return;
+    const power = Math.min(charge / BOMB_MAX_CHARGE, 1);
+    const radius = 70 + power * 230;
+    const dmg = 6 + Math.floor(power * 24);
+    const cx = p[1].x, cy = p[1].y;
+    const target = worlds[1];
+    for (let ei = target.enemies.length - 1; ei >= 0; ei--) {
+        const e = target.enemies[ei];
+        if (Math.hypot(e.x - cx, e.y - cy) < radius + e.size) {
+            e.hp -= dmg;
+            if (e.hp <= 0) {
+                if (e.cls === 'huge') hugeAlive = false;
+                target.enemies.splice(ei, 1);
+            }
+        }
+    }
+    target.explosions.push({ x: cx, y: cy, r: 0, maxR: radius, t: 0 });
+}
+
+// マップ生成（木々・川）
+function genMap(world) {
+    world.forest = [];
+    world.river = [];
+    // 木々
+    for (let i = 0; i < 220; i++) world.forest.push({ x: Math.random()*400, y: Math.random()*8000, r: Math.random()*22+12 });
+    // 川（蛇行する帯）
+    let rX = 200;
+    for (let y = 0; y <= 8000; y += 20) {
+        rX += Math.sin(y * 0.01) * 7 + (Math.random() * 10 - 5);
+        rX = Math.max(80, Math.min(320, rX));
+        world.river.push({ x: rX, y });
+    }
+}
+worlds.forEach(genMap);
+
+let hugeAlive = false; // 特大の敵は全体で1体のみ
+
+function updateWorld(worldIdx) {
+    const world = worlds[worldIdx];
+    const ship = p[worldIdx];
+
+    // 背景スクロール進行
+    world.sY = (world.sY - 1.5 <= 0) ? 8000 : world.sY - 1.5;
+
+    if (gameOver) return;
+
+    // 敵出現（1画面先のCOM画面からのみ新規発生、大中小を多数出現。特大は全体で1体のみ）
+    if (worldIdx === 1 && Math.random() < 0.045) {
+        const r = Math.random();
+        let cls = r < 0.5 ? 'small' : (r < 0.8 ? 'medium' : 'large');
+        if (!hugeAlive && Math.random() < 0.03) { cls = 'huge'; hugeAlive = true; }
+        const stat = ENEMY_STATS[cls];
+        const count = cls === 'small' ? (1 + Math.floor(Math.random()*3)) : 1;
+        for (let i = 0; i < count; i++) {
+            world.enemies.push({
+                x: Math.random() * w, y: -20 - i*40,
+                type: Math.random() < 0.5 ? 'air' : 'ground',
+                cls, size: stat.size, hp: stat.hp
+            });
+        }
+    }
+
+    // 弾の移動処理
+    world.b.forEach(b => b.y -= 12);
+
+    // 【通信ケーブルによる弾の1画面先行同期システム】
+    if (worldIdx === 0) {
+        for (let bi = world.b.length - 1; bi >= 0; bi--) {
+            if (world.b[bi].y < 0) {
+                worlds[1].b.push({ x: world.b[bi].x, y: h, com: false });
+                world.b.splice(bi, 1);
+            }
+        }
+    } else {
+        world.b = world.b.filter(b => b.y > -20);
+    }
+
+    // 敵の処理（大中小特大でスピード・移動が異なる、体当たりなし）
+    world.enemies.forEach(e => {
+        const spd = ENEMY_STATS[e.cls].spd;
+        if (e.type === 'air') { e.y += spd; e.x += Math.sin(e.y * 0.02) * (e.cls === 'large' || e.cls === 'huge' ? 0.5 : 1.0); }
+        else { e.y += spd * 0.5; }
+
+        // 敵弾発射（玉数を旧仕様の1/10に）
+        if (!e.t) e.t = 0;
+        const fireInterval = (e.cls === 'huge' ? 400 : e.cls === 'large' ? 500 : e.cls === 'medium' ? 750 : 1000) * 10;
+        if (++e.t > fireInterval) {
+            e.t = 0;
+            if (!e.eb) e.eb = [];
+            const shots = e.cls === 'huge' ? 4 : e.cls === 'large' ? 3 : 1;
+            for (let s = 0; s < shots; s++) {
+                const angle = Math.atan2(ship.y - e.y, ship.x - e.x) + (s - (shots-1)/2) * 0.3;
+                e.eb.push({ x: e.x, y: e.y, dx: Math.cos(angle) * 1.5, dy: Math.sin(angle) * 1.5 });
+            }
+        }
+        if (e.eb) {
+            e.eb.forEach(eb => { eb.x += eb.dx; eb.y += eb.dy; });
+            e.eb = e.eb.filter(eb => eb.y < h + 20 && eb.x >= -20 && eb.x <= w + 20);
+        }
+    });
+
+    // 衝突判定（弾 vs 敵、hpを削り切るまで撃破しない）
+    for (let bi = world.b.length - 1; bi >= 0; bi--) {
+        let hit = false;
+        for (let ei = world.enemies.length - 1; ei >= 0; ei--) {
+            const bHit = world.b[bi].com ? BULLET_HALF_W_COM : BULLET_HALF_W;
+            if (Math.hypot(world.b[bi].x - world.enemies[ei].x, world.b[bi].y - world.enemies[ei].y) < world.enemies[ei].size + bHit) {
+                world.enemies[ei].hp -= 1;
+                if (world.enemies[ei].hp <= 0) {
+                    if (world.enemies[ei].cls === 'huge') hugeAlive = false;
+                    world.enemies.splice(ei, 1);
+                }
+                hit = true; break;
+            }
+        }
+        if (hit) world.b.splice(bi, 1);
+    }
+
+    // 衝突判定（敵弾 vs 機体）
+    if (ship.alive) {
+        world.enemies.forEach(e => {
+            if (e.eb) {
+                for (let idx = e.eb.length - 1; idx >= 0; idx--) {
+                    const eb = e.eb[idx];
+                    if (ship.invuln <= 0 && Math.hypot(eb.x - ship.x, eb.y - ship.y) < ship.size + 3) {
+                        e.eb.splice(idx, 1);
+                        ship.lives -= 1;
+                        ship.invuln = 90;
+                        if (ship.lives <= 0) { ship.lives = 0; ship.alive = false; }
+                        if (!p[0].alive && !p[1].alive) gameOver = true;
+                    }
+                }
+            }
+        });
+    }
+
+    // 衝突判定（敵本体との接触 → 爆発で1ミス）
+    if (ship.alive && ship.invuln <= 0) {
+        for (let ei = world.enemies.length - 1; ei >= 0; ei--) {
+            const e = world.enemies[ei];
+            if (Math.hypot(e.x - ship.x, e.y - ship.y) < ship.size + e.size) {
+                if (e.cls === 'huge') hugeAlive = false;
+                world.enemies.splice(ei, 1);
+                world.explosions.push({ x: ship.x, y: ship.y, r: 0, maxR: 60, t: 0 });
+                ship.lives -= 1;
+                ship.invuln = 90;
+                if (ship.lives <= 0) { ship.lives = 0; ship.alive = false; }
+                if (!p[0].alive && !p[1].alive) gameOver = true;
+                break;
+            }
+        }
+    }
+    if (ship.invuln > 0) ship.invuln--;
+
+    // 敵のしんがり配送（COM画面からプレイヤー画面への流し込み）
+    if (worldIdx === 1) {
+        for (let ei = world.enemies.length - 1; ei >= 0; ei--) {
+            if (world.enemies[ei].y > h + 20) {
+                worlds[0].enemies.push({ x: world.enemies[ei].x, y: -20, type: world.enemies[ei].type, cls: world.enemies[ei].cls, size: world.enemies[ei].size, hp: world.enemies[ei].hp });
+                world.enemies.splice(ei, 1);
+            }
+        }
+    } else {
+        for (let ei = world.enemies.length - 1; ei >= 0; ei--) {
+            if (world.enemies[ei].y > h + 50) {
+                if (world.enemies[ei].cls === 'huge') hugeAlive = false;
+                world.enemies.splice(ei, 1);
+            }
+        }
+    }
+
+    // 爆発エフェクトの進行
+    for (let xi = world.explosions.length - 1; xi >= 0; xi--) {
+        const ex = world.explosions[xi];
+        ex.t++;
+        ex.r = ex.maxR * Math.min(ex.t / 15, 1);
+        if (ex.t > 30) world.explosions.splice(xi, 1);
+    }
+}
+
+function update() {
+    if (gameOver) { updateWorld(0); updateWorld(1); return; }
+
+    // 1P（プレイヤー）移動・攻撃・ボムチャージ
+    if (p[0].alive) {
+        if (keys['ArrowLeft'] && p[0].x > 30) p[0].x -= p[0].speed;
+        if (keys['ArrowRight'] && p[0].x < w - 30) p[0].x += p[0].speed;
+        if (keys['ArrowUp'] && p[0].y > 30) p[0].y -= p[0].speed;
+        if (keys['ArrowDown'] && p[0].y < h - 30) p[0].y += p[0].speed;
+        if (keys[' ']) {
+            // チャージ中は通常弾を撃てない
+            p[0].charge = Math.min(p[0].charge + 1, BOMB_MAX_CHARGE);
+        } else if (worlds[0].b.length < 5 && Math.random() < 0.2) {
+            worlds[0].b.push({ x: p[0].x, y: p[0].y, com: false });
+        }
+    }
+
+    // 2P（COM）AI：右画面の世界（worlds[1]）の敵を狙う
+    if (p[1].alive) {
+        let target = worlds[1].enemies.find(e => e.type === 'air' && e.y > 0);
+        p[1].tX = target ? target.x : w / 2 + Math.sin(Date.now() * 0.002) * 100;
+        p[1].tY = target ? target.y + 120 : h * 0.8;
+
+        ['x', 'y'].forEach(axis => {
+            let diff = p[1]['t' + axis.toUpperCase()] - p[1][axis];
+            if (Math.abs(diff) > 4) p[1][axis] += Math.sign(diff) * p[1].speed;
+        });
+        if (Math.random() < 0.15 && worlds[1].b.length < 5) worlds[1].b.push({ x: p[1].x, y: p[1].y, com: true });
+    }
+
+    // 壁はみ出し防止
+    p.forEach(ship => {
+        ship.x = Math.max(30, Math.min(w - 30, ship.x));
+        ship.y = Math.max(30, Math.min(h - 30, ship.y));
+    });
+
+    updateWorld(0);
+    updateWorld(1);
+}
+
+function resetGame() {
+    gameOver = false;
+    hugeAlive = false;
+    worlds.forEach(world => { world.enemies = []; world.b = []; world.sY = 8000; world.explosions = []; genMap(world); });
+    worlds[1].sY = worlds[0].sY - h;
+    p[0].x = w/2; p[0].y = h*0.8; p[0].lives = 3; p[0].alive = true; p[0].invuln = 0; p[0].charge = 0;
+    p[1].x = w/2; p[1].y = h*0.8; p[1].tX = p[1].x; p[1].tY = p[1].y; p[1].lives = 3; p[1].alive = true; p[1].invuln = 0;
+}
+
+function drawWorld(c, worldIdx) {
+    const world = worlds[worldIdx];
+    c.fillStyle = '#2d5a27'; c.fillRect(0, 0, w, h);
+    c.fillStyle = '#1c3d18';
+
+    world.forest.forEach(f => {
+        let lY = f.y - world.sY; if (lY < -f.r) lY += 8000;
+        if (lY >= -f.r && lY <= h + f.r) { c.beginPath(); c.arc((f.x/400)*w, lY, f.r, 0, Math.PI*2); c.fill(); }
+    });
+
+    c.strokeStyle = '#2b75a0'; c.lineWidth = w * 0.12; c.lineCap = c.lineJoin = 'round'; c.beginPath();
+    let isFirst = true;
+    world.river.forEach(pt => {
+        let lY = pt.y - world.sY; if (lY < -100) lY += 8000;
+        if (lY >= -100 && lY <= h + 100) {
+            let sX = (pt.x / 400) * w;
+            if (isFirst) { c.moveTo(sX, lY); isFirst = false; } else { c.lineTo(sX, lY); }
+        }
+    });
+    c.stroke();
+}
+
+function drawShip(c, sX, sY, size, color) {
+    c.fillStyle = color; c.strokeStyle = '#fff'; c.lineWidth = 2; c.beginPath();
+    c.moveTo(sX, sY - size*1.5); c.lineTo(sX - size*1.2, sY + size);
+    c.lineTo(sX, sY + size*0.5); c.lineTo(sX + size*1.2, sY + size);
+    c.closePath(); c.fill(); c.stroke();
+}
+
+function loop() {
+    update();
+
+    p.forEach((ship, i) => {
+        const c = ctx[i];
+        const world = worlds[i];
+
+        c.clearRect(0, 0, w, h);
+        drawWorld(c, i);
+
+        // 敵と体力ゲージ描画
+        world.enemies.forEach(e => {
+            c.fillStyle = ENEMY_STATS[e.cls].color;
+            c.beginPath();
+            if (e.type === 'air') { c.arc(e.x, e.y, e.size, 0, Math.PI*2); c.fill(); }
+            else { c.fillRect(e.x-e.size, e.y-e.size, e.size*2, e.size*2); }
+
+            const maxHp = ENEMY_STATS[e.cls].hp;
+            c.fillStyle = '#000'; c.fillRect(e.x - e.size, e.y - e.size - 8, e.size*2, 4);
+            c.fillStyle = '#2ecc71'; c.fillRect(e.x - e.size, e.y - e.size - 8, e.size*2 * (e.hp/maxHp), 4);
+
+            if (e.eb) {
+                c.fillStyle = '#f1c40f';
+                e.eb.forEach(eb => { c.beginPath(); c.arc(eb.x, eb.y, 4, 0, Math.PI*2); c.fill(); });
+            }
+        });
+
+        // 弾の描画（自機は通常サイズ、COMは大きいまま）
+        c.fillStyle = '#00ffff';
+        world.b.forEach(b => {
+            const hw = b.com ? BULLET_HALF_W_COM : BULLET_HALF_W;
+            const bh = b.com ? BULLET_H_COM : BULLET_H;
+            c.fillRect(b.x - hw, b.y, hw*2, bh);
+        });
+
+        // ボム爆発エフェクト（COM画面中心に発生）
+        world.explosions.forEach(ex => {
+            const alpha = 1 - ex.t / 30;
+            c.strokeStyle = `rgba(255,220,80,${alpha})`; c.lineWidth = 6;
+            c.beginPath(); c.arc(ex.x, ex.y, ex.r, 0, Math.PI*2); c.stroke();
+            c.fillStyle = `rgba(255,220,80,${alpha*0.2})`;
+            c.beginPath(); c.arc(ex.x, ex.y, ex.r, 0, Math.PI*2); c.fill();
+        });
+
+        // 自機描画（無敵中は点滅、撃墜後は非表示）
+        if (ship.alive && !(ship.invuln > 0 && Math.floor(ship.invuln/6)%2===0)) {
+            drawShip(c, ship.x, ship.y, ship.size, i === 0 ? '#e74c3c' : '#3498db');
+        }
+
+        // 残機表示
+        c.fillStyle = '#fff'; c.font = 'bold 14px sans-serif';
+        c.fillText('LIVES: ' + ship.lives, 10, h - 14);
+
+        // 1P画面にボムチャージゲージ表示
+        if (i === 0) {
+            const gw = 120, gh = 10, gx = 10, gy = h - 34;
+            c.fillStyle = '#000'; c.fillRect(gx, gy, gw, gh);
+            const ratio = p[0].charge / BOMB_MAX_CHARGE;
+            c.fillStyle = ratio >= 1 ? '#f1c40f' : '#3498db';
+            c.fillRect(gx, gy, gw * ratio, gh);
+            c.strokeStyle = '#fff'; c.lineWidth = 1; c.strokeRect(gx, gy, gw, gh);
+            c.fillStyle = '#fff'; c.font = 'bold 11px sans-serif'; c.fillText('BOMB (HOLD SPACE)', gx, gy - 4);
+        }
+
+        // ゲームオーバー表示
+        if (gameOver) {
+            c.fillStyle = 'rgba(0,0,0,0.6)'; c.fillRect(0, 0, w, h);
+            c.fillStyle = '#fff'; c.textAlign = 'center';
+            c.font = 'bold 28px sans-serif'; c.fillText('GAME OVER', w/2, h/2 - 10);
+            c.font = 'bold 16px sans-serif'; c.fillText('PRESS ENTER TO RETRY', w/2, h/2 + 24);
+            c.textAlign = 'left';
+        }
+    });
+    requestAnimationFrame(loop);
+}
+
+// 起動
+resize(); requestAnimationFrame(loop);
+</script>
+</body>
+</html>
